@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
@@ -28,6 +29,12 @@
             android:exported="false" />
         <activity
             android:name=".video.H264StreamAnalyzerActivity"
+            android:exported="false" />
+        <activity
+            android:name=".video.VideoDecodeActivity"
+            android:exported="false" />
+        <activity
+            android:name=".video.HlsDiagnosticsActivity"
             android:exported="false" />
         <activity
             android:name=".video.VideoSoftEncodeActivity"

@@ -5,6 +5,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <cstdio>
@@ -20,6 +21,7 @@
 
 extern "C" {
 #include "libavcodec/avcodec.h"
+#include "libavcodec/bsf.h"
 #include "libavcodec/codec.h"
 #include "libavformat/avformat.h"
 #include "libavutil/audio_fifo.h"
@@ -30,6 +32,7 @@ extern "C" {
 #include "libavutil/mathematics.h"
 #include "libavutil/opt.h"
 #include "libavutil/samplefmt.h"
+#include "libavutil/time.h"
 #include "libswresample/swresample.h"
 }
 
@@ -394,6 +397,225 @@ namespace {
         std::ostringstream oss;
         oss << rational.num << '/' << rational.den;
         return oss.str();
+    }
+
+    int InterruptHlsProbe(void *opaque) {
+        return av_gettime_relative() >= *static_cast<const int64_t *>(opaque);
+    }
+
+    struct HlsVideoDemuxer {
+        AVFormatContext *input = nullptr;
+        AVPacket *packet = nullptr;
+        AVStream *track = nullptr;
+        AVStream *audioTrack = nullptr;
+        int64_t startUs = 0;
+        std::atomic<bool> cancelled{false};
+        int64_t deadlineUs = 0;
+        decltype(AVFormatContext::io_open) openIo = nullptr;
+        decltype(AVFormatContext::io_close2) closeIo = nullptr;
+        AVIOContext *firstSegment = nullptr;
+        int64_t firstSegmentStart = 0;
+        int64_t firstSegmentEnd = -1;
+        int segmentsOpened = 0;
+        std::string segmentFormat = "unknown";
+
+        ~HlsVideoDemuxer() {
+            av_packet_free(&packet);
+            avformat_close_input(&input);
+        }
+
+        static int Interrupt(void *opaque) {
+            const auto &session = *static_cast<HlsVideoDemuxer *>(opaque);
+            return session.cancelled.load() || av_gettime_relative() >= session.deadlineUs;
+        }
+
+        static int OpenIo(AVFormatContext *context, AVIOContext **io, const char *url, int flags,
+                          AVDictionary **options) {
+            auto &session = *static_cast<HlsVideoDemuxer *>(context->opaque);
+            const int result = session.openIo(context, io, url, flags, options);
+            if (result < 0) return result;
+
+            std::string path(url);
+            path = path.substr(0, path.find_first_of("?#"));
+            const auto dot = path.find_last_of('.');
+            const std::string extension = dot == std::string::npos ? "" : path.substr(dot);
+            if (extension != ".ts" && extension != ".m4s" && extension != ".mp4") return result;
+
+            // Probe the bytes in AVIO's buffer, then restore its logical read position.
+            const int64_t start = avio_tell(*io);
+            unsigned char bytes[4096 + AVPROBE_PADDING_SIZE]{};
+            const int size = avio_read_partial(*io, bytes, 4096);
+            if (size > 0 && avio_seek(*io, start, SEEK_SET) != start) {
+                session.closeIo(context, *io);
+                *io = nullptr;
+                return AVERROR(EIO);
+            }
+            if (size <= 0) return result;
+
+            AVProbeData probe{"", bytes, size, nullptr};
+            int score = 0;
+            const AVInputFormat *format = av_probe_input_format3(&probe, 1, &score);
+            if (format != nullptr && std::strcmp(format->name, "mpegts") == 0) {
+                session.segmentFormat = "MPEG-TS";
+                if (++session.segmentsOpened == 1) {
+                    session.firstSegment = *io;
+                    session.firstSegmentStart = start;
+                }
+            } else if (format != nullptr && std::strncmp(format->name, "mov,", 4) == 0) {
+                session.segmentFormat = "fMP4";
+            }
+            return result;
+        }
+
+        static int CloseIo(AVFormatContext *context, AVIOContext *io) {
+            auto &session = *static_cast<HlsVideoDemuxer *>(context->opaque);
+            if (io == session.firstSegment) {
+                session.firstSegmentEnd = avio_tell(io) - session.firstSegmentStart;
+                session.firstSegment = nullptr;
+            }
+            return session.closeIo(context, io);
+        }
+    };
+
+    void ThrowDemuxError(JNIEnv *env, const char *stage, int error) {
+        const std::string message = std::string(stage) + ": " + AvErrorToString(error) +
+            " (" + std::to_string(error) + ')';
+        jclass exceptionClass = env->FindClass("java/io/IOException");
+        if (exceptionClass != nullptr) env->ThrowNew(exceptionClass, message.c_str());
+    }
+
+    jbyteArray CopyToJava(JNIEnv *env, const uint8_t *data, int size) {
+        jbyteArray bytes = env->NewByteArray(size);
+        if (bytes != nullptr && size > 0) {
+            env->SetByteArrayRegion(bytes, 0, size, reinterpret_cast<const jbyte *>(data));
+        }
+        return bytes;
+    }
+
+    jbyteArray CopyVideoConfig(JNIEnv *env, const AVCodecParameters *codec) {
+        if (codec->codec_id != AV_CODEC_ID_HEVC || codec->extradata_size == 0) {
+            return CopyToJava(env, codec->extradata, codec->extradata_size);
+        }
+
+        // The filter converts HEVC configuration records to Annex B and preserves Annex B input.
+        AVBSFContext *filter = nullptr;
+        const AVBitStreamFilter *hevcFilter = av_bsf_get_by_name("hevc_mp4toannexb");
+        int result = hevcFilter == nullptr ? AVERROR_BSF_NOT_FOUND : av_bsf_alloc(hevcFilter, &filter);
+        if (result >= 0) result = avcodec_parameters_copy(filter->par_in, codec);
+        if (result >= 0) result = av_bsf_init(filter);
+        jbyteArray config = result < 0 ? nullptr :
+            CopyToJava(env, filter->par_out->extradata, filter->par_out->extradata_size);
+        av_bsf_free(&filter);
+        if (result < 0) ThrowDemuxError(env, "read HEVC configuration", result);
+        return config;
+    }
+
+    int SelectHlsVideoStream(AVFormatContext *input, int64_t targetPixelCount) {
+        const int64_t target = std::max<int64_t>(0, targetPixelCount);
+
+        int selectedIndex = -1;
+        int64_t selectedPixelCount = 0;
+        int64_t selectedDistance = 0;
+        for (unsigned int index = 0; index < input->nb_streams; ++index) {
+            const AVCodecParameters *codec = input->streams[index]->codecpar;
+            if (codec->codec_type != AVMEDIA_TYPE_VIDEO || codec->width <= 0 || codec->height <= 0) {
+                continue;
+            }
+
+            const int64_t pixelCount = static_cast<int64_t>(codec->width) * codec->height;
+            const int64_t distance = pixelCount >= target ? pixelCount - target : target - pixelCount;
+            if (selectedIndex < 0 || distance < selectedDistance ||
+                (distance == selectedDistance && pixelCount < selectedPixelCount)) {
+                selectedIndex = static_cast<int>(index);
+                selectedPixelCount = pixelCount;
+                selectedDistance = distance;
+            }
+        }
+        if (selectedIndex >= 0) return selectedIndex;
+        return av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    }
+
+    std::string ProbeHlsVideo(const char *url, int64_t targetPixelCount) {
+        constexpr int kSampleCount = 12;
+        constexpr int64_t kTimeoutUs = 30000000;
+        int64_t deadlineUs = av_gettime_relative() + kTimeoutUs;
+        auto *input = avformat_alloc_context();
+        if (input == nullptr) {
+            return "ERROR: could not allocate FFmpeg input context.";
+        }
+        input->interrupt_callback = {InterruptHlsProbe, &deadlineUs};
+
+        AVDictionary *options = nullptr;
+        av_dict_set(&options, "rw_timeout", "8000000", 0);
+        int result = avformat_open_input(&input, url, nullptr, &options);
+        av_dict_free(&options);
+
+        std::ostringstream report;
+        auto appendError = [&](const char *stage, int error) {
+            report << "ERROR: " << stage << ": " << AvErrorToString(error) << " (" << error << ')';
+            if (InterruptHlsProbe(&deadlineUs)) {
+                report << " [probe timed out]";
+            }
+        };
+        if (result < 0) {
+            appendError("avformat_open_input", result);
+            return report.str();
+        }
+        const auto closeInput = [](AVFormatContext *context) { avformat_close_input(&context); };
+        const std::unique_ptr<AVFormatContext, decltype(closeInput)> inputOwner(input, closeInput);
+        report << "Opened input: " << input->iformat->name << '\n';
+
+        result = avformat_find_stream_info(input, nullptr);
+        if (result < 0) {
+            appendError("avformat_find_stream_info", result);
+            return report.str();
+        }
+        const int videoIndex = SelectHlsVideoStream(input, targetPixelCount);
+        if (videoIndex < 0) {
+            appendError("find video stream", videoIndex);
+            return report.str();
+        }
+        const AVStream *video = input->streams[videoIndex];
+        const AVCodecParameters *codec = video->codecpar;
+        report << "Video stream #" << videoIndex << " / " << input->nb_streams << " streams\n"
+               << "Codec: " << avcodec_get_name(codec->codec_id) << '\n'
+               << "Resolution: " << codec->width << 'x' << codec->height << '\n'
+               << "Time base: " << RationalToString(video->time_base) << "\n\n";
+
+        const auto freePacket = [](AVPacket *packet) { av_packet_free(&packet); };
+        const std::unique_ptr<AVPacket, decltype(freePacket)> packet(av_packet_alloc(), freePacket);
+        if (!packet) {
+            return report.str() + "ERROR: could not allocate FFmpeg packet.";
+        }
+
+        int samplesRead = 0;
+        while (samplesRead < kSampleCount && !InterruptHlsProbe(&deadlineUs)) {
+            result = av_read_frame(input, packet.get());
+            if (result < 0) {
+                break;
+            }
+            if (packet->stream_index == videoIndex && packet->size > 0) {
+                report << "#" << ++samplesRead << "  " << packet->size << " bytes  PTS=";
+                if (packet->pts == AV_NOPTS_VALUE) {
+                    report << "N/A";
+                } else {
+                    report << av_rescale_q(packet->pts, video->time_base, AV_TIME_BASE_Q) << " us";
+                }
+                if (packet->flags & AV_PKT_FLAG_KEY) {
+                    report << "  [key]";
+                }
+                report << '\n';
+            }
+            av_packet_unref(packet.get());
+        }
+
+        report << "\nVideo samples read: " << samplesRead << " / " << kSampleCount << '\n';
+        if (samplesRead == kSampleCount || (samplesRead > 0 && result == AVERROR_EOF)) {
+            report << "OK: FFmpeg read video samples.";
+        } else {
+            appendError("av_read_frame", result < 0 ? result : AVERROR_EXIT);
+        }
+        return report.str();
     }
 
     bool FindNextStartCode(
@@ -2011,6 +2233,199 @@ Java_io_ffmpegtutotial_player_internal_NativeInstance_analyzeH264Stream(
     std::string result = AnalyzeH264Stream(filePathChars);
     env->ReleaseStringUTFChars(filePath, filePathChars);
     return env->NewStringUTF(result.c_str());
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_io_ffmpegtutotial_player_internal_NativeInstance_probeHlsVideo(
+    JNIEnv *env,
+    jclass,
+    jstring url,
+    jlong targetPixelCount
+) {
+    if (url == nullptr) {
+        return env->NewStringUTF("ERROR: HLS URL is null.");
+    }
+    const char *urlChars = env->GetStringUTFChars(url, nullptr);
+    if (urlChars == nullptr) {
+        return nullptr;
+    }
+    std::string report = ProbeHlsVideo(urlChars, targetPixelCount);
+    env->ReleaseStringUTFChars(url, urlChars);
+    return env->NewStringUTF(report.c_str());
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_lovelymaple_codec_video_HlsVideoDemuxer_nativeCreate(JNIEnv *, jobject) {
+    return reinterpret_cast<jlong>(new HlsVideoDemuxer());
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_lovelymaple_codec_video_HlsVideoDemuxer_nativeOpen(
+    JNIEnv *env, jobject, jlong handle, jstring url, jlong targetPixelCount,
+    jboolean observeSegments, jboolean includeAudio
+) {
+    auto &session = *reinterpret_cast<HlsVideoDemuxer *>(handle);
+    session.deadlineUs = av_gettime_relative() + 30000000;
+    session.input = avformat_alloc_context();
+    session.packet = av_packet_alloc();
+    if (session.input == nullptr || session.packet == nullptr) {
+        ThrowDemuxError(env, "allocate demuxer", AVERROR(ENOMEM));
+        return nullptr;
+    }
+    session.input->opaque = &session;
+    session.input->interrupt_callback = {HlsVideoDemuxer::Interrupt, &session};
+    if (observeSegments) {
+        session.openIo = session.input->io_open;
+        session.closeIo = session.input->io_close2;
+        session.input->io_open = HlsVideoDemuxer::OpenIo;
+        session.input->io_close2 = HlsVideoDemuxer::CloseIo;
+    }
+
+    const char *urlChars = env->GetStringUTFChars(url, nullptr);
+    if (urlChars == nullptr) return nullptr;
+    AVDictionary *options = nullptr;
+    av_dict_set(&options, "rw_timeout", "12000000", 0);
+    if (observeSegments) {
+        // Let the diagnostic observe each segment open in read order.
+        av_dict_set(&options, "http_persistent", "0", 0);
+        av_dict_set(&options, "http_multiple", "0", 0);
+    }
+    int result = avformat_open_input(&session.input, urlChars, nullptr, &options);
+    av_dict_free(&options);
+    env->ReleaseStringUTFChars(url, urlChars);
+    if (result < 0) {
+        ThrowDemuxError(env, "avformat_open_input", result);
+        return nullptr;
+    }
+    result = avformat_find_stream_info(session.input, nullptr);
+    if (result < 0) {
+        ThrowDemuxError(env, "avformat_find_stream_info", result);
+        return nullptr;
+    }
+    const int videoIndex = SelectHlsVideoStream(session.input, targetPixelCount);
+    if (videoIndex < 0) {
+        ThrowDemuxError(env, "find video stream", videoIndex);
+        return nullptr;
+    }
+    session.track = session.input->streams[videoIndex];
+    if (session.input->start_time != AV_NOPTS_VALUE) {
+        session.startUs = session.input->start_time;
+    } else if (session.track->start_time != AV_NOPTS_VALUE) {
+        session.startUs = av_rescale_q(session.track->start_time, session.track->time_base, AV_TIME_BASE_Q);
+    }
+    if (includeAudio) {
+        const int audioIndex = av_find_best_stream(session.input, AVMEDIA_TYPE_AUDIO, -1, videoIndex, nullptr, 0);
+        if (audioIndex >= 0) session.audioTrack = session.input->streams[audioIndex];
+    }
+    for (unsigned int index = 0; index < session.input->nb_streams; ++index) {
+        if (session.input->streams[index] != session.track && session.input->streams[index] != session.audioTrack) {
+            session.input->streams[index]->discard = AVDISCARD_ALL;
+        }
+    }
+
+    jobject audio = nullptr;
+    if (session.audioTrack != nullptr) {
+        const AVCodecParameters *parameters = session.audioTrack->codecpar;
+        jclass audioClass = env->FindClass("com/lovelymaple/codec/video/HlsAudioTrack");
+        if (audioClass == nullptr) return nullptr;
+        jmethodID audioCtor = env->GetMethodID(audioClass, "<init>", "(Ljava/lang/String;II[B)V");
+        if (audioCtor == nullptr) return nullptr;
+        jstring audioCodec = env->NewStringUTF(avcodec_get_name(parameters->codec_id));
+        if (audioCodec == nullptr) return nullptr;
+        jbyteArray audioConfig = CopyToJava(env, parameters->extradata, parameters->extradata_size);
+        if (audioConfig == nullptr) return nullptr;
+        audio = env->NewObject(audioClass, audioCtor, audioCodec, parameters->sample_rate,
+                               parameters->ch_layout.nb_channels, audioConfig);
+        if (audio == nullptr) return nullptr;
+    }
+
+    const AVCodecParameters *codec = session.track->codecpar;
+    jbyteArray config = CopyVideoConfig(env, codec);
+    if (config == nullptr) return nullptr;
+    jclass trackClass = env->FindClass("com/lovelymaple/codec/video/HlsVideoTrack");
+    if (trackClass == nullptr) return nullptr;
+    jmethodID constructor = env->GetMethodID(
+        trackClass, "<init>", "(Ljava/lang/String;Ljava/lang/String;II[BLcom/lovelymaple/codec/video/HlsAudioTrack;JJZ)V");
+    if (constructor == nullptr) return nullptr;
+    jstring codecName = env->NewStringUTF(avcodec_get_name(codec->codec_id));
+    if (codecName == nullptr) return nullptr;
+    jstring segmentFormat = env->NewStringUTF(session.segmentFormat.c_str());
+    if (segmentFormat == nullptr) return nullptr;
+    const jlong durationUs = std::max<int64_t>(0, session.input->duration);
+    const jboolean seekable = durationUs > 0 && (session.input->ctx_flags & AVFMTCTX_UNSEEKABLE) == 0;
+    return env->NewObject(trackClass, constructor, codecName, segmentFormat,
+                          codec->width, codec->height, config, audio,
+                          static_cast<jlong>(session.startUs), durationUs, seekable);
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_lovelymaple_codec_video_HlsVideoDemuxer_nativeReadSample(
+    JNIEnv *env, jobject, jlong handle
+) {
+    auto &session = *reinterpret_cast<HlsVideoDemuxer *>(handle);
+    session.deadlineUs = av_gettime_relative() + 15000000;
+    AVPacket *packet = session.packet;
+    while (!HlsVideoDemuxer::Interrupt(&session)) {
+        const int result = av_read_frame(session.input, packet);
+        if (result < 0) {
+            if (result != AVERROR_EOF && !session.cancelled.load()) {
+                ThrowDemuxError(env, "av_read_frame", result);
+            }
+            return nullptr;
+        }
+        const bool isAudio = session.audioTrack != nullptr && packet->stream_index == session.audioTrack->index;
+        if ((isAudio || packet->stream_index == session.track->index) && packet->size > 0) {
+            break;
+        }
+        av_packet_unref(packet);
+    }
+    if (packet->size <= 0) {
+        if (!session.cancelled.load()) ThrowDemuxError(env, "av_read_frame", AVERROR(ETIMEDOUT));
+        return nullptr;
+    }
+
+    const AVStream *stream = session.input->streams[packet->stream_index];
+    auto toMicroseconds = [&](int64_t timestamp) -> jlong {
+        return timestamp == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
+            av_rescale_q(timestamp, stream->time_base, AV_TIME_BASE_Q);
+    };
+    const jlong ptsUs = toMicroseconds(packet->pts);
+    const jlong dtsUs = toMicroseconds(packet->dts);
+    const jboolean key = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+    const jlong position = packet->pos;
+    jbyteArray data = CopyToJava(env, packet->data, packet->size);
+    av_packet_unref(packet);
+    if (data == nullptr) return nullptr;
+    jclass sampleClass = env->FindClass("com/lovelymaple/codec/video/HlsSample");
+    if (sampleClass == nullptr) return nullptr;
+    jmethodID constructor = env->GetMethodID(sampleClass, "<init>", "([BJJZJIJZ)V");
+    if (constructor == nullptr) return nullptr;
+    return env->NewObject(sampleClass, constructor, data, ptsUs, dtsUs, key, position,
+                          session.segmentsOpened, static_cast<jlong>(session.firstSegmentEnd),
+                          static_cast<jboolean>(stream == session.audioTrack));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_lovelymaple_codec_video_HlsVideoDemuxer_nativeSeek(
+    JNIEnv *env, jobject, jlong handle, jlong positionUs
+) {
+    auto &session = *reinterpret_cast<HlsVideoDemuxer *>(handle);
+    session.deadlineUs = av_gettime_relative() + 15000000;
+    const int64_t timestamp = av_rescale_q(session.startUs + positionUs, AV_TIME_BASE_Q,
+                                          session.track->time_base);
+    const int result = av_seek_frame(session.input, session.track->index, timestamp, AVSEEK_FLAG_BACKWARD);
+    if (result < 0) ThrowDemuxError(env, "seek HLS", result);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_lovelymaple_codec_video_HlsVideoDemuxer_nativeCancel(JNIEnv *, jobject, jlong handle) {
+    reinterpret_cast<HlsVideoDemuxer *>(handle)->cancelled.store(true);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_lovelymaple_codec_video_HlsVideoDemuxer_nativeClose(JNIEnv *, jobject, jlong handle) {
+    delete reinterpret_cast<HlsVideoDemuxer *>(handle);
 }
 
 extern "C"

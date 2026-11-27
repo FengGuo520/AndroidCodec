@@ -25,6 +25,8 @@ public class NativeInstance {
 
     public native String analyzeH264Stream(long nativePtr, String filePath);
 
+    public static native String probeHlsVideo(String url, long targetPixelCount);
+
     public native String muxToFlv(long nativePtr, String videoPath, String audioPath, String outputPath);
 
     public native String openLiveFlvMuxer(
