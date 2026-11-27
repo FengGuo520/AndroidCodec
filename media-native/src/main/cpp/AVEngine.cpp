@@ -27,6 +27,7 @@ extern "C" {
 #include "libavutil/audio_fifo.h"
 #include "libavutil/avutil.h"
 #include "libavutil/channel_layout.h"
+#include "libavutil/dict.h"
 #include "libavutil/error.h"
 #include "libavutil/frame.h"
 #include "libavutil/mathematics.h"
@@ -508,6 +509,82 @@ namespace {
         av_bsf_free(&filter);
         if (result < 0) ThrowDemuxError(env, "read HEVC configuration", result);
         return config;
+    }
+
+    jbyteArray CopyHlsMetadata(JNIEnv *env, const AVDictionary *metadata, const char *key) {
+        const auto *entry = av_dict_get(metadata, key, nullptr, 0);
+        if (entry == nullptr || env->ExceptionCheck()) return nullptr;
+        return CopyToJava(env, reinterpret_cast<const uint8_t *>(entry->value),
+                          static_cast<int>(std::strlen(entry->value)));
+    }
+
+    jobjectArray CopyHlsTrackInfo(JNIEnv *env, const HlsVideoDemuxer &session) {
+        const auto *input = session.input;
+        std::vector<const AVStream *> tracks;
+        for (unsigned int index = 0; index < input->nb_streams; ++index) {
+            const auto *stream = input->streams[index];
+            const auto type = stream->codecpar->codec_type;
+            if (type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO || type == AVMEDIA_TYPE_SUBTITLE) {
+                tracks.push_back(stream);
+            }
+        }
+
+        jclass trackClass = env->FindClass("com/lovelymaple/codec/video/TrackInfo");
+        if (trackClass == nullptr) return nullptr;
+        jmethodID constructor = env->GetMethodID(trackClass, "<init>",
+            "(ILjava/lang/String;Ljava/lang/String;[B[BZIIIILjava/lang/String;JDZZ)V");
+        if (constructor == nullptr) return nullptr;
+        jobjectArray result = env->NewObjectArray(static_cast<jsize>(tracks.size()), trackClass, nullptr);
+        if (result == nullptr) return nullptr;
+
+        for (jsize index = 0; index < static_cast<jsize>(tracks.size()); ++index) {
+            if (env->PushLocalFrame(8) < 0) return nullptr;
+            const auto *stream = tracks[index];
+            const auto *parameters = stream->codecpar;
+            jstring type = env->NewStringUTF(av_get_media_type_string(parameters->codec_type));
+            jstring codec = env->ExceptionCheck() ? nullptr : env->NewStringUTF(avcodec_get_name(parameters->codec_id));
+            jbyteArray language = CopyHlsMetadata(env, stream->metadata, "language");
+            jbyteArray title = CopyHlsMetadata(env, stream->metadata, "title");
+            const char *sampleFormat = parameters->codec_type == AVMEDIA_TYPE_AUDIO
+                ? av_get_sample_fmt_name(static_cast<AVSampleFormat>(parameters->format)) : nullptr;
+            jstring audioSampleFormat = !env->ExceptionCheck() && sampleFormat
+                ? env->NewStringUTF(sampleFormat) : nullptr;
+            if (!env->ExceptionCheck()) {
+                const auto rate = stream->avg_frame_rate;
+                jobject info = env->NewObject(trackClass, constructor,
+                    static_cast<jint>(stream->index), type, codec, language, title,
+                    static_cast<jboolean>(stream == session.track || stream == session.audioTrack),
+                    parameters->width, parameters->height, parameters->sample_rate,
+                    parameters->ch_layout.nb_channels, audioSampleFormat,
+                    static_cast<jlong>(std::max<int64_t>(0, parameters->bit_rate)),
+                    static_cast<jdouble>(rate.num > 0 && rate.den > 0 ? av_q2d(rate) : 0),
+                    static_cast<jboolean>((stream->disposition & AV_DISPOSITION_DEFAULT) != 0),
+                    static_cast<jboolean>((stream->disposition & AV_DISPOSITION_FORCED) != 0));
+                if (info != nullptr) env->SetObjectArrayElement(result, index, info);
+            }
+            env->PopLocalFrame(nullptr);
+            if (env->ExceptionCheck()) return nullptr;
+        }
+        return result;
+    }
+
+    jobject CopyHlsMediaInfo(JNIEnv *env, const HlsVideoDemuxer &session, jstring url) {
+        jclass infoClass = env->FindClass("com/lovelymaple/codec/video/MediaInfo");
+        if (infoClass == nullptr) return nullptr;
+        jmethodID constructor = env->GetMethodID(infoClass, "<init>",
+            "(Ljava/lang/String;[BJZLjava/lang/String;J[Lcom/lovelymaple/codec/video/TrackInfo;)V");
+        if (constructor == nullptr) return nullptr;
+        jobjectArray tracks = CopyHlsTrackInfo(env, session);
+        if (tracks == nullptr) return nullptr;
+        jstring segmentFormat = env->NewStringUTF(session.segmentFormat.c_str());
+        if (segmentFormat == nullptr) return nullptr;
+        const auto *input = session.input;
+        jbyteArray title = CopyHlsMetadata(env, input->metadata, "title");
+        if (env->ExceptionCheck()) return nullptr;
+        const jlong durationUs = std::max<int64_t>(0, input->duration);
+        const jboolean seekable = durationUs > 0 && (input->ctx_flags & AVFMTCTX_UNSEEKABLE) == 0;
+        return env->NewObject(infoClass, constructor, url, title, durationUs, seekable, segmentFormat,
+                              static_cast<jlong>(std::max<int64_t>(0, input->bit_rate)), tracks);
     }
 
     int SelectHlsVideoStream(AVFormatContext *input, int64_t targetPixelCount) {
@@ -2346,17 +2423,15 @@ Java_com_lovelymaple_codec_video_HlsVideoDemuxer_nativeOpen(
     jclass trackClass = env->FindClass("com/lovelymaple/codec/video/HlsVideoTrack");
     if (trackClass == nullptr) return nullptr;
     jmethodID constructor = env->GetMethodID(
-        trackClass, "<init>", "(Ljava/lang/String;Ljava/lang/String;II[BLcom/lovelymaple/codec/video/HlsAudioTrack;JJZ)V");
+        trackClass, "<init>",
+        "(Ljava/lang/String;II[BLcom/lovelymaple/codec/video/HlsAudioTrack;JLcom/lovelymaple/codec/video/MediaInfo;)V");
     if (constructor == nullptr) return nullptr;
     jstring codecName = env->NewStringUTF(avcodec_get_name(codec->codec_id));
     if (codecName == nullptr) return nullptr;
-    jstring segmentFormat = env->NewStringUTF(session.segmentFormat.c_str());
-    if (segmentFormat == nullptr) return nullptr;
-    const jlong durationUs = std::max<int64_t>(0, session.input->duration);
-    const jboolean seekable = durationUs > 0 && (session.input->ctx_flags & AVFMTCTX_UNSEEKABLE) == 0;
-    return env->NewObject(trackClass, constructor, codecName, segmentFormat,
-                          codec->width, codec->height, config, audio,
-                          static_cast<jlong>(session.startUs), durationUs, seekable);
+    jobject mediaInfo = CopyHlsMediaInfo(env, session, url);
+    if (mediaInfo == nullptr) return nullptr;
+    return env->NewObject(trackClass, constructor, codecName, codec->width, codec->height, config, audio,
+                          static_cast<jlong>(session.startUs), mediaInfo);
 }
 
 extern "C" JNIEXPORT jobject JNICALL

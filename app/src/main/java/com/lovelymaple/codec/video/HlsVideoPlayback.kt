@@ -22,8 +22,8 @@ internal class HlsVideoPlayback(
     private val surface: Surface,
     private val startPositionUs: Long,
     startPaused: Boolean,
-    private val onTimeline: (Long, Boolean) -> Unit,
     private val onVideoSize: (Int, Int) -> Unit,
+    private val onMediaInfoChanged: (MediaInfo) -> Unit,
     private val onReport: (String) -> Unit,
     private val onFinished: (String) -> Unit
 ) {
@@ -50,6 +50,17 @@ internal class HlsVideoPlayback(
     private val stopped = AtomicBoolean(false)
     private val readerThread = thread(start = false, name = "HlsVideoRead") { readInput() }
     private val decoderThread = thread(start = false, name = "HlsVideoDecode") { play() }
+    @Volatile
+    private var mediaInfo: MediaInfo? = null
+    private val subtitleThread = thread(start = false, name = "HlsSubtitleRenditions") {
+        val info = checkNotNull(mediaInfo)
+        if (!stopped.get()) {
+            val subtitles = runCatching { HlsSubtitleRenditions.load(info.sourceUrl) }.getOrDefault(emptyList())
+            if (!stopped.get() && !Thread.currentThread().isInterrupted && subtitles.isNotEmpty()) {
+                publishMediaInfo(info.copy(trackInfos = info.trackInfos + subtitles))
+            }
+        }
+    }
     private var details = ""
     private var submittedFrames = 0L
     private var droppedFrames = 0L
@@ -80,11 +91,21 @@ internal class HlsVideoPlayback(
         decoderThread.start()
     }
 
+    fun currentMediaInfo(): MediaInfo? = mediaInfo
+
+    fun currentTrackInfo(): List<TrackInfo> = currentMediaInfo()?.trackInfos.orEmpty()
+
+    private fun publishMediaInfo(info: MediaInfo) {
+        mediaInfo = info
+        onMediaInfoChanged(info)
+    }
+
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
         demuxer.cancel()
         readerThread.interrupt()
         decoderThread.interrupt()
+        subtitleThread.interrupt()
     }
 
     private fun readInput() {
@@ -128,7 +149,8 @@ internal class HlsVideoPlayback(
             details = "${track.codec.uppercase()} ${track.width}x${track.height}"
             mediaStartUs = track.startUs
             val targetPtsUs = if (startPositionUs > 0L) track.startUs + startPositionUs else Long.MIN_VALUE
-            onTimeline(track.durationUs, track.seekable)
+            publishMediaInfo(track.mediaInfo)
+            if (track.mediaInfo.trackInfos.none { it.type == TrackInfo.Type.SUBTITLE }) subtitleThread.start()
             if (track.codec != "hevc" || !track.hevcParameterSets().containsAll(listOf("VPS", "SPS", "PPS"))) {
                 throw IOException("Playback requires an HEVC track with VPS, SPS and PPS.")
             }
@@ -153,6 +175,7 @@ internal class HlsVideoPlayback(
         } catch (error: Exception) {
             result = "Playback error: ${error.message ?: error.javaClass.simpleName}"
         } finally {
+            subtitleThread.interrupt()
             demuxer.cancel()
             readerThread.interrupt()
             audio?.close()

@@ -3,17 +3,22 @@ package com.lovelymaple.codec.video
 import androidx.annotation.Keep
 
 @Keep
-internal class HlsVideoTrack(
+class HlsVideoTrack(
     val codec: String,
-    val segmentFormat: String,
     val width: Int,
     val height: Int,
     val codecConfig: ByteArray,
     val audio: HlsAudioTrack?,
     val startUs: Long,
-    val durationUs: Long,
-    val seekable: Boolean
+    val mediaInfo: MediaInfo
 ) {
+    val segmentFormat: String
+        get() = mediaInfo.segmentFormat
+    val durationUs: Long
+        get() = mediaInfo.durationUs
+    val seekable: Boolean
+        get() = mediaInfo.seekable
+
     fun hevcParameterSets(): Set<String> {
         if (codec != "hevc") return emptySet()
 
@@ -34,7 +39,7 @@ internal class HlsVideoTrack(
 }
 
 @Keep
-internal class HlsAudioTrack(
+class HlsAudioTrack(
     val codec: String,
     val sampleRate: Int,
     val channelCount: Int,
@@ -42,7 +47,7 @@ internal class HlsAudioTrack(
 )
 
 @Keep
-internal class HlsSample(
+class HlsSample(
     val data: ByteArray,
     val ptsUs: Long,
     val dtsUs: Long,
@@ -57,7 +62,7 @@ internal class HlsSample(
 }
 
 @Keep
-internal class HlsVideoDemuxer : AutoCloseable {
+class HlsVideoDemuxer : AutoCloseable {
     private companion object {
         init {
             System.loadLibrary("codec")

@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HLS 清单下载器</title>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #182943;
+    --muted: #56677f;
+    --line: #e0e7f0;
+    --accent: #1555bb;
+    --accent-hover: #104597;
+    --surface: #fff;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: #f2f5fa;
+    color: var(--ink);
+    font: 15px/1.6 system-ui, "Microsoft YaHei", sans-serif;
+  }
+  main { width: min(1080px, calc(100% - 48px)); margin: clamp(32px, 6vw, 76px) auto; }
+  h1 { margin: 0 0 20px; font-size: clamp(26px, 4vw, 36px); line-height: 1.25; }
+  .panel {
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: var(--surface);
+    box-shadow: 0 8px 24px rgb(21 41 72 / 5%);
+  }
+  form { padding: 22px 24px; }
+  label { display: block; margin-bottom: 8px; font-weight: 650; }
+  .form-row, .results-header { display: flex; align-items: center; gap: 12px; }
+  input {
+    min-width: 0;
+    flex: 1;
+    padding: 10px 12px;
+    border: 1px solid #b9c7da;
+    border-radius: 8px;
+    background: #f8fafd;
+    color: var(--ink);
+    font: inherit;
+  }
+  input:focus { border-color: var(--accent); background: var(--surface); }
+  :is(input, button, a, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  button, a[download] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 8px 16px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    font: inherit;
+    font-weight: 650;
+    white-space: nowrap;
+    text-decoration: none;
+  }
+  button { background: var(--accent); color: white; cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--accent-hover); }
+  button:disabled { cursor: wait; opacity: .65; }
+  a[download] { border-color: #c7d9f5; background: #edf4ff; color: var(--accent-hover); }
+  a[download]:hover { background: #e1ecfd; }
+  .results { margin-top: 20px; overflow: hidden; }
+  .results-header { justify-content: space-between; min-height: 76px; padding: 15px 24px; }
+  h2 { margin: 0; font-size: 19px; }
+  #status { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+  #status[data-state="partial"] { color: #963c24; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  col.file { width: 41%; }
+  col.kind { width: 15%; }
+  th, td { padding: 10px 16px; text-align: left; vertical-align: top; }
+  :is(th, td):first-child { padding-inline-start: 24px; }
+  :is(th, td):last-child { padding-inline-end: 24px; }
+  th { border-block: 1px solid var(--line); background: #f6f8fc; color: var(--muted); font-size: 13px; font-weight: 650; }
+  td { border-bottom: 1px solid #edf1f6; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: #f8faff; }
+  .filename { display: block; overflow-wrap: anywhere; font: 650 13px/1.7 ui-monospace, Consolas, monospace; }
+  .kind-label { display: inline-block; padding: 1px 7px; border-radius: 5px; background: #eff3f9; color: #40536c; font-size: 12px; white-space: nowrap; }
+  .kind-label[data-kind="master"] { background: #e9f1ff; color: #174f9f; }
+  .kind-label[data-kind="subtitles"] { background: #eeeafb; color: #524087; }
+  .kind-label[data-kind="failed"] { background: #fcefe9; color: #963c24; }
+  .source summary { display: flex; align-items: center; gap: 7px; width: fit-content; max-width: 100%; color: var(--muted); cursor: pointer; list-style: none; font-size: 13px; }
+  .source summary::-webkit-details-marker { display: none; }
+  .source summary::before { flex: 0 0 auto; content: "▸"; }
+  .source[open] summary::before { content: "▾"; }
+  .source-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .source code { display: block; margin-top: 5px; overflow-wrap: anywhere; color: var(--ink); font-size: 12px; user-select: all; }
+  @media (max-width: 600px) {
+    main { width: calc(100% - 24px); }
+    form, .results-header { padding: 14px; }
+    .form-row { flex-wrap: wrap; }
+    input { flex-basis: 100%; }
+    col.file { width: 40%; }
+    col.kind { width: 22%; }
+    th, td, :is(th, td):first-child, :is(th, td):last-child { padding-inline: 8px; }
+    a[download] { padding-inline: 9px; font-size: 13px; }
+  }
+</style>
+<main>
+  <h1>HLS 清单下载器</h1>
+  <form id="form" class="panel">
+    <label for="url">主清单 URL</label>
+    <div class="form-row">
+      <input id="url" type="url" placeholder="https://…/master.m3u8" spellcheck="false" required>
+      <button id="fetch" type="submit">读取清单</button>
+    </div>
+  </form>
+  <section id="results" class="panel results" aria-labelledby="results-title" hidden>
+    <div class="results-header">
+      <div>
+        <h2 id="results-title">清单结果</h2>
+        <p id="status" role="status"></p>
+      </div>
+      <a id="download" download="hls-playlists.zip" hidden>下载清单 ZIP</a>
+    </div>
+    <table id="playlist-table" hidden>
+      <colgroup><col class="file"><col class="kind"><col></colgroup>
+      <thead><tr><th scope="col">文件名</th><th scope="col">类型</th><th scope="col">来源地址</th></tr></thead>
+      <tbody id="result"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+  const form = document.querySelector('#form');
+  const input = document.querySelector('#url');
+  const button = document.querySelector('#fetch');
+  const download = document.querySelector('#download');
+  const status = document.querySelector('#status');
+  const results = document.querySelector('#results');
+  const table = document.querySelector('#playlist-table');
+  const result = document.querySelector('#result');
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const uriTags = new Set(['#EXT-X-MEDIA', '#EXT-X-I-FRAME-STREAM-INF', '#EXT-X-IMAGE-STREAM-INF', '#EXT-X-RENDITION-REPORT']);
+  const kindLabels = { master: '主清单', video: '视频', audio: '音轨', subtitles: '字幕', iframe: 'I 帧', image: '图片', media: '媒体清单', failed: '读取失败' };
+
+  function* references(text) {
+    let variant = false;
+    for (const line of text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)) {
+      if (!line.startsWith('#')) {
+        if (variant) yield { uri: line, kind: 'video' };
+        variant = false;
+        continue;
+      }
+      const colon = line.indexOf(':');
+      if (colon < 0) continue;
+      const tag = line.slice(0, colon);
+      if (tag === '#EXT-X-STREAM-INF') variant = true;
+      if (uriTags.has(tag)) {
+        const matches = [...line.slice(colon + 1).matchAll(/(?:^|,)\s*([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)];
+        const attributes = new Map(matches.map(([, key, value]) => [key, value.replace(/^"|"$/g, '')]));
+        const uri = attributes.get('URI');
+        if (uri) {
+          const mediaType = attributes.get('TYPE')?.toLowerCase();
+          const kind = tag === '#EXT-X-I-FRAME-STREAM-INF' ? 'iframe' :
+            tag === '#EXT-X-IMAGE-STREAM-INF' ? 'image' :
+            ['video', 'audio', 'subtitles'].includes(mediaType) ? mediaType : 'media';
+          yield { uri, kind };
+        }
+      }
+    }
+  }
+
+  function playlistUrl(value, base) {
+    const url = new URL(value, base);
+    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('清单地址须使用 HTTP 或 HTTPS');
+    url.hash = '';
+    return url.href;
+  }
+
+  function showPlaylist(name, kind, url, error) {
+    const row = result.insertRow();
+    const filename = document.createElement('span');
+    filename.className = 'filename';
+    filename.textContent = name;
+    row.insertCell().append(filename);
+
+    const type = document.createElement('span');
+    type.className = 'kind-label';
+    type.dataset.kind = error ? 'failed' : kind;
+    type.textContent = error ? kindLabels.failed : kindLabels[kind];
+    row.insertCell().append(type);
+
+    const source = document.createElement('details');
+    source.className = 'source';
+    source.open = Boolean(error);
+    const summary = document.createElement('summary');
+    const preview = document.createElement('span');
+    preview.className = 'source-preview';
+    const address = new URL(url);
+    const path = address.pathname.split('/').filter(Boolean);
+    preview.textContent = error || `${address.host}${path.length > 2 ? '/…' : ''}${path.length ? '/' + path.slice(-2).join('/') : ''}`;
+    preview.title = url;
+    summary.append(preview);
+    const fullAddress = document.createElement('code');
+    fullAddress.textContent = url;
+    source.append(summary, fullAddress);
+    row.insertCell().append(source);
+    table.hidden = false;
+  }
+
+  // Store the original playlist bytes in an uncompressed ZIP.
+  function makeZip(files) {
+    const local = [];
+    const directory = [];
+    let offset = 0;
+    let directorySize = 0;
+    for (const { name, bytes } of files) {
+      const filename = encoder.encode(name);
+      let crc = 0xffffffff;
+      for (const byte of bytes) {
+        crc ^= byte;
+        for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+      }
+      crc ^= 0xffffffff;
+
+      const header = new Uint8Array(30 + filename.length);
+      const entry = new DataView(header.buffer);
+      entry.setUint32(0, 0x04034b50, true);
+      entry.setUint16(4, 20, true);
+      entry.setUint16(12, 33, true);
+      entry.setUint32(14, crc, true);
+      entry.setUint32(18, bytes.length, true);
+      entry.setUint32(22, bytes.length, true);
+      entry.setUint16(26, filename.length, true);
+      header.set(filename, 30);
+      local.push(header, bytes);
+
+      const index = new Uint8Array(46 + filename.length);
+      const record = new DataView(index.buffer);
+      record.setUint32(0, 0x02014b50, true);
+      record.setUint16(4, 20, true);
+      index.set(header.subarray(4, 30), 6);
+      record.setUint32(42, offset, true);
+      index.set(filename, 46);
+      directory.push(index);
+      directorySize += index.length;
+      offset += header.length + bytes.length;
+    }
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, files.length, true);
+    end.setUint16(10, files.length, true);
+    end.setUint32(12, directorySize, true);
+    end.setUint32(16, offset, true);
+    return new Blob([...local, ...directory, end.buffer], { type: 'application/zip' });
+  }
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (download.hasAttribute('href')) URL.revokeObjectURL(download.href);
+    download.removeAttribute('href');
+    download.hidden = true;
+    result.replaceChildren();
+    results.hidden = false;
+    table.hidden = true;
+    delete status.dataset.state;
+    status.textContent = '正在读取清单…';
+    button.disabled = true;
+
+    const files = [];
+    const seen = new Set();
+    let failures = 0;
+    try {
+      const queue = [{ url: playlistUrl(input.value.trim()), kind: 'media' }];
+      for (const { url, kind } of queue) {
+        if (seen.has(url)) continue;
+        seen.add(url);
+        let name = new URL(url).pathname.split('/').pop() || 'playlist.m3u8';
+        let effectiveUrl = url;
+        try {
+          const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          const text = decoder.decode(bytes);
+          if (text.split('\n', 1)[0].trim() !== '#EXTM3U') {
+            throw new Error('响应未以 #EXTM3U 开头，可能返回了网页验证');
+          }
+          effectiveUrl = response.url || url;
+          const baseName = new URL(effectiveUrl).pathname.split('/').pop().replace(/\.m3u8$/i, '');
+          const safeName = baseName.replace(/[^a-z0-9_-]/gi, '_').slice(0, 80) || 'playlist';
+          name = `${String(files.length + 1).padStart(3, '0')}-${safeName}.m3u8`;
+          files.push({ name, bytes });
+          const isMaster = /^#EXT-X-(?:STREAM-INF|MEDIA|I-FRAME-STREAM-INF|IMAGE-STREAM-INF):/m.test(text);
+          showPlaylist(name, isMaster ? 'master' : kind, effectiveUrl);
+          seen.add(playlistUrl(effectiveUrl));
+          for (const child of references(text)) {
+            try {
+              queue.push({ url: playlistUrl(child.uri, effectiveUrl), kind: child.kind });
+            } catch (error) {
+              failures++;
+              showPlaylist(child.uri, child.kind, effectiveUrl, error.message);
+            }
+          }
+        } catch (error) {
+          failures++;
+          showPlaylist(name, kind, effectiveUrl, error.message);
+        }
+      }
+      if (files.length) {
+        download.href = URL.createObjectURL(makeZip(files));
+        download.textContent = failures ? '下载已读取的清单 ZIP' : '下载清单 ZIP';
+        download.hidden = false;
+      }
+      status.dataset.state = failures ? 'partial' : 'success';
+      status.textContent = failures ? `已读取 ${files.length} 份 · ${failures} 份失败` : `已读取 ${files.length} 份清单`;
+    } catch (error) {
+      status.dataset.state = 'partial';
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+</script>
+</html>

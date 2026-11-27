@@ -1,5 +1,8 @@
 package io.ffmpegtutotial.player.internal;
 
+import androidx.annotation.Keep;
+
+@Keep
 public class NativeInstance {
 
     static {

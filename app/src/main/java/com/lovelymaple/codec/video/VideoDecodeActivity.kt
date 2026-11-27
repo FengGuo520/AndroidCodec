@@ -9,6 +9,7 @@ import android.util.Size
 import android.view.SurfaceHolder
 import android.widget.FrameLayout
 import android.widget.SeekBar
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -34,6 +35,7 @@ class VideoDecodeActivity : AppCompatActivity() {
     private var isScrubbing = false
     private var pendingSeek: SeekRequest? = null
     private var videoSize: Size? = null
+    private var trackInfoDialog: AlertDialog? = null
     private val progressHandler = Handler(Looper.getMainLooper())
     private val progressTick = object : Runnable {
         override fun run() {
@@ -61,6 +63,7 @@ class VideoDecodeActivity : AppCompatActivity() {
 
         binding.playButton.setOnClickListener { togglePlayback() }
         binding.stopButton.setOnClickListener { stopPlayback(binding) }
+        binding.trackInfoButton.setOnClickListener { showTrackInfo() }
         binding.playbackSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
                 if (!fromUser) return
@@ -102,6 +105,7 @@ class VideoDecodeActivity : AppCompatActivity() {
 
     override fun onStop() {
         progressHandler.removeCallbacks(progressTick)
+        trackInfoDialog?.dismiss()
         pendingSeek = null
         activePlayback?.stop()
         super.onStop()
@@ -118,8 +122,56 @@ class VideoDecodeActivity : AppCompatActivity() {
         })
         binding.playbackSeek.isEnabled = playback != null && !isStopping && isSeekable && durationMs > 0
         binding.stopButton.isEnabled = !isStopping && playback != null
+        binding.trackInfoButton.isEnabled = !isStopping && playback?.currentTrackInfo().orEmpty().isNotEmpty()
         showFrameRates()
     }
+
+    private fun showTrackInfo() {
+        val tracks = activePlayback?.currentTrackInfo().orEmpty()
+        if (tracks.isEmpty()) return
+        trackInfoDialog = AlertDialog.Builder(this)
+            .setTitle(R.string.video_decode_track_info)
+            .setMessage(formatTracks(tracks))
+            .setPositiveButton(android.R.string.ok, null)
+            .setOnDismissListener { trackInfoDialog = null }
+            .show()
+    }
+
+    private fun formatTracks(tracks: List<TrackInfo>): String {
+        val sections = listOf(
+            TrackInfo.Type.VIDEO to R.string.video_decode_video_tracks,
+            TrackInfo.Type.AUDIO to R.string.video_decode_audio_tracks,
+            TrackInfo.Type.SUBTITLE to R.string.video_decode_subtitle_tracks
+        )
+        val byType = tracks.groupBy(TrackInfo::type)
+        return sections.joinToString("\n\n") { (type, heading) ->
+            val rows = byType[type].orEmpty().joinToString("\n", transform = ::formatTrack)
+            getString(heading) + "\n" + rows.ifEmpty { getString(R.string.video_decode_no_tracks) }
+        }
+    }
+
+    private fun formatTrack(track: TrackInfo): String = buildList {
+        if (track.streamIndex >= 0) {
+            add(getString(R.string.video_decode_track_index, track.streamIndex))
+        } else {
+            add(getString(R.string.video_decode_track_declared))
+        }
+        if (track.selected) add(getString(R.string.video_decode_track_selected))
+        track.title?.takeIf(String::isNotBlank)?.let(::add)
+        track.language?.takeIf(String::isNotBlank)?.let(::add)
+        track.codecName?.let(::add)
+        if (track.width > 0 && track.height > 0) {
+            add(getString(R.string.video_decode_track_resolution, track.width, track.height))
+        }
+        if (track.frameRate > 0) add(getString(R.string.video_decode_track_frame_rate, track.frameRate))
+        if (track.sampleRate > 0) add(getString(R.string.video_decode_track_sample_rate, track.sampleRate))
+        if (track.channelCount > 0) add(getString(R.string.video_decode_track_channels, track.channelCount))
+        track.audioSampleFormat?.let(::add)
+        if (track.bitrate >= 1_000L) add(getString(R.string.video_decode_track_bitrate, track.bitrate / 1_000L))
+        track.groupId?.let { add(getString(R.string.video_decode_track_group, it)) }
+        if (track.isDefault) add(getString(R.string.video_decode_track_default))
+        if (track.isForced) add(getString(R.string.video_decode_track_forced))
+    }.joinToString(" · ")
 
     private fun showFrameRates() {
         val rates = if (isStopping) null else activePlayback?.currentFrameRates()
@@ -128,6 +180,7 @@ class VideoDecodeActivity : AppCompatActivity() {
     }
 
     private fun stopPlayback(binding: ActivityVideoDecodeBinding) {
+        trackInfoDialog?.dismiss()
         pendingSeek = null
         isStopping = true
         activePlayback?.stop()
@@ -235,21 +288,25 @@ class VideoDecodeActivity : AppCompatActivity() {
             surface = surface,
             startPositionUs = startMs * 1_000L,
             startPaused = paused,
-            onTimeline = { durationUs, seekable ->
-                runOnUiThread {
-                    if (activePlayback === playback && !isStopping) {
-                        durationMs = (durationUs / 1_000).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                        isSeekable = seekable
-                        if (!isScrubbing) showPosition(positionMs)
-                        updateControls(binding)
-                    }
-                }
-            },
             onVideoSize = { width, height ->
                 runOnUiThread {
                     if (activePlayback === playback && width > 0 && height > 0) {
                         videoSize = Size(width, height)
                         resizeVideoArea()
+                    }
+                }
+            },
+            onMediaInfoChanged = { info ->
+                runOnUiThread {
+                    if (activePlayback === playback && !isStopping && !isFinishing && !isDestroyed) {
+                        val mediaDurationMs = info.durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        if (durationMs != mediaDurationMs) {
+                            durationMs = mediaDurationMs
+                            if (!isScrubbing) showPosition(positionMs)
+                        }
+                        isSeekable = info.seekable
+                        updateControls(binding)
+                        trackInfoDialog?.setMessage(formatTracks(info.trackInfos))
                     }
                 }
             },
@@ -265,6 +322,7 @@ class VideoDecodeActivity : AppCompatActivity() {
                 Log.i(TAG, report)
                 runOnUiThread {
                     if (activePlayback === playback) {
+                        trackInfoDialog?.dismiss()
                         activePlayback = null
                         isStopping = false
                         val seek = pendingSeek

@@ -21,7 +21,7 @@ const val DEFAULT_VIDEO_PIXEL_COUNT = 1280L * 626
 3. 用 64 位整数计算每路的 `pixels = width × height`，比较 `abs(pixels - target)`。差值最小的流胜出。差值相同时，选像素数较小的一路。
 4. 找不到任何宽高有效的视频流时，回退到 `av_find_best_stream()`。成功时返回的是 FFmpeg 的 `stream_index`，供后续取包和关联音频使用。
 
-同一个 `SelectHlsVideoStream()` 同时用于 `ProbeHlsVideo()` 和原生解封装入口。探测只统计选中视频流的样本。播放通过解封装入口打开流，优先查找与选中视频关联的音频，再把其余流设为 `AVDISCARD_ALL`。这里的选择在每次打开输入时执行，播放期间没有按网速切换清晰度的逻辑。[选流函数](../app/src/main/cpp/AVEngine.cpp#L513) · [解封装入口](../app/src/main/cpp/AVEngine.cpp#L2264)
+同一个 `SelectHlsVideoStream()` 同时用于 `ProbeHlsVideo()` 和原生解封装入口。探测只统计选中视频流的样本。播放通过解封装入口打开流，优先查找与选中视频关联的音频，再把其余流设为 `AVDISCARD_ALL`。这里的选择在每次打开输入时执行，播放期间没有按网速切换清晰度的逻辑。[选流函数](../media-native/src/main/cpp/AVEngine.cpp#L513) · [解封装入口](../media-native/src/main/cpp/AVEngine.cpp#L2264)
 
 ## 用示例主列表计算
 

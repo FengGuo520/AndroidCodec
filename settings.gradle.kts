@@ -24,4 +24,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "AndroidCodec"
 include(":app")
+include(":media-native")
  
