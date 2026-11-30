@@ -31,12 +31,6 @@
             android:name=".video.H264StreamAnalyzerActivity"
             android:exported="false" />
         <activity
-            android:name=".video.VideoDecodeActivity"
-            android:exported="false" />
-        <activity
-            android:name=".video.HlsDiagnosticsActivity"
-            android:exported="false" />
-        <activity
             android:name=".video.VideoSoftEncodeActivity"
             android:exported="false" />
         <activity

@@ -19,8 +19,6 @@ import com.lovelymaple.codec.video.DeviceCodecInfoActivity
 import com.lovelymaple.codec.video.H264ProfileLevelGuideActivity
 import com.lovelymaple.codec.video.H264StreamAnalyzerActivity
 import com.lovelymaple.codec.video.H265StreamAnalyzerActivity
-import com.lovelymaple.codec.video.HlsDiagnosticsActivity
-import com.lovelymaple.codec.video.VideoDecodeActivity
 import com.lovelymaple.codec.video.VideoEncodeActivity
 import com.lovelymaple.codec.video.VideoSoftEncodeActivity
 
@@ -77,12 +75,6 @@ class MainActivity : AppCompatActivity() {
                         HomeDestination.VIDEO_SOFT_ENCODE ->
                             startActivity(Intent(this, VideoSoftEncodeActivity::class.java))
 
-                        HomeDestination.VIDEO_DECODE ->
-                            startActivity(Intent(this, VideoDecodeActivity::class.java))
-
-                        HomeDestination.HLS_DIAGNOSTICS ->
-                            startActivity(Intent(this, HlsDiagnosticsActivity::class.java))
-
                         HomeDestination.AUDIO_CAPTURE ->
                             startActivity(Intent(this, AudioCaptureActivity::class.java))
 
@@ -127,8 +119,6 @@ private enum class HomeDestination {
     H264_ANALYZER,
     H265_ANALYZER,
     VIDEO_SOFT_ENCODE,
-    VIDEO_DECODE,
-    HLS_DIAGNOSTICS,
     AUDIO_CAPTURE,
     AAC_ENCODE
 }
@@ -177,16 +167,6 @@ private object FeatureCatalog {
                     R.string.feature_video_soft_encode_title,
                     R.string.feature_video_soft_encode_summary,
                     HomeDestination.VIDEO_SOFT_ENCODE
-                ),
-                FeatureItem(
-                    R.string.feature_video_decode_title,
-                    R.string.feature_video_decode_summary,
-                    HomeDestination.VIDEO_DECODE
-                ),
-                FeatureItem(
-                    R.string.feature_hls_diagnostics_title,
-                    R.string.feature_hls_diagnostics_summary,
-                    HomeDestination.HLS_DIAGNOSTICS
                 )
             )
         ),
